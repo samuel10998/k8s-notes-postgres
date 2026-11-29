@@ -60,6 +60,16 @@ curl.exe http://localhost:8083/api/notes
 - **PostgreSQL:** `postgres:16.16-trixie`, 1 replika, dáta na PVC 1 Gi
 - **klaster:** kind, 1 control-plane a 2 workery, Kubernetes 1.35.8
 
+## Prevádzka
+
+Overené v klastri:
+- škálovanie a update na novú verziu bez výpadku, rollback na predchádzajúcu (`kubectl scale`, `set image`, `rollout undo`)
+- zmena ConfigMapy sa prejaví až po `kubectl rollout restart`
+- zmazaný Pod hneď nahradí ReplicaSet
+- dáta prežijú reštart aj zmazanie Deploymentu databázy, lebo PVC je v samostatnom súbore
+
+Podrobnosti sú v [docs/postup.md](docs/postup.md).
+
 ## Upratanie
 
 ```powershell
@@ -77,6 +87,5 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- prevádzka: scale, update, rollback, dáta po reštarte databázy
 - riešenie porúch: zlý tag image, zlé heslo, zlý port
 - Ingress, Helm, bezpečnosť, CI/CD

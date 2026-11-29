@@ -371,3 +371,78 @@ Pody sa potom reštartovali (`RESTARTS 1`). API asi 30 sekúnd hlásilo `lookup 
 - `kubectl run test -it -rm -i busy-box`: správne je `--rm --image=busybox:1.36`
 - `curl.exe` s JSON s medzerami v PowerShelli 5.1 nefunguje, preto `Invoke-RestMethod`
 - `Failed to connect`: `port-forward` nebežal, alebo bol na inom porte, než na ktorý som volal
+
+---
+
+## Krok 5: prevádzka (`feature/operations`)
+
+**Cieľ:** vyskúšať, ako sa appka správa pri bežných zásahoch: škálovanie, nová verzia, rollback, zmena konfigurácie, výpadok Podu a databázy.
+
+Pody som sledoval v druhom okne (`kubectl get pods -n notes-dev -o wide -w`) a z busyboxu v klastri som v slučke volal API:
+
+```sh
+while true; do wget -qO- -T 2 http://notes-api/api/info; echo; sleep 1; done
+```
+
+### Škálovanie
+
+```powershell
+kubectl scale --replicas=3 deployment/notes-api -n notes-dev
+kubectl scale --replicas=2 deployment/notes-api -n notes-dev
+```
+
+- nový Pod bol najprv `Running 0/1`, až po readiness `1/1`, a vtedy pribudol do endpointov (3 IP)
+- pri návrate na 2 skončil najnovší Pod (`Completed`, appka sa korektne ukončila po `SIGTERM`)
+- `scale` mení len klaster, v súbore zostáva `replicas: 2`
+
+### Nová verzia a rollback
+
+```powershell
+kubectl set image deployment/notes-api notes-api=notes-api:1.1.0 -n notes-dev
+kubectl rollout status deployment/notes-api -n notes-dev
+kubectl rollout history deployment/notes-api -n notes-dev
+kubectl rollout undo deployment/notes-api --to-revision=1 -n notes-dev
+```
+
+- rolling update: vznikol nový ReplicaSet (nový hash v mene Podov), chvíľu bežali 3 Pody a starý skončil až vtedy, keď bol nový Ready. Slučka prešla z `1.0.0` na `1.1.0` bez chyby.
+- rollback znova použil starý ReplicaSet (pôvodný hash). Revízia 1 sa v histórii zmenila na 3.
+- pri rollbacku jedna požiadavka skončila `wget: download timed out`. Pod skončil skôr, než sa zmena endpointov dostala na všetky uzly. Pomohol by `preStop` hook s krátkym čakaním.
+- v praxi by som verziu menil v súbore a commitol. `set image` spôsobí, že klaster sa líši od Gitu.
+
+### Zmena ConfigMapy
+
+- `APP_ENV` som v súbore zmenil na `development` a aplikoval. `/api/info` stále vracal `dev`.
+- premenné z `envFrom` sa načítajú len pri štarte kontajnera, preto `kubectl rollout restart deployment/notes-api -n notes-dev`. Potom `development`.
+- nakoniec som vrátil `dev`
+
+### Self-healing
+
+```powershell
+kubectl delete pod <api-pod> -n notes-dev
+kubectl describe pod <novy-pod> -n notes-dev
+```
+
+- hneď vznikol nový Pod s rovnakým hashom
+- nový Pod má `Controlled By: ReplicaSet/notes-api-...` a ReplicaSet má `Controlled By: Deployment/notes-api`. Deployment spravuje ReplicaSety, ReplicaSet spravuje Pody.
+
+### Databáza
+
+```powershell
+kubectl rollout restart deployment/postgres-deployment -n notes-dev
+kubectl delete pod -l app=postgres -n notes-dev
+kubectl delete deployment postgres-deployment -n notes-dev
+kubectl apply -f k8s/21-postgres.yaml
+kubectl exec -n notes-dev deploy/postgres-deployment -- psql -U notes -d notes -c "SELECT * FROM notes;"
+```
+
+- vo všetkých troch prípadoch poznámka zostala, PVC aj volume boli rovnaké
+- databáza vždy naštartovala na `notes-worker`, lebo PV z `local-path` je priečinok na tom uzle
+- pri `rollout restart` sa uplatnila stratégia `Recreate`. Pri zmazaní Podu nie: nový Pod vznikol skôr, než starý skončil.
+- API počas výpadku nereštartovalo (`RESTARTS 0`), liveness databázu nekontroluje. `/readyz` vrátil na 1 až 2 sekundy 503, ale readiness probe (každých 10 s, 3 neúspechy) taký krátky výpadok nezachytila, takže API zostalo `1/1`.
+
+### Problémy
+
+- `rollout history notes-api` bez druhu objektu nefungoval, treba `deployment/notes-api`
+- `/api/readyz` vrátil 404, správna cesta je `/readyz`
+- sledovanie s `-l app=notes-api` ukázalo len API, na databázu treba sledovať bez filtra
+- po vrátení `APP_ENV` Git hlásil zmenu: v pôvodnom súbore bola medzera na konci riadku. Súbor som vrátil cez `git restore`.
