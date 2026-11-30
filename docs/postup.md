@@ -505,3 +505,52 @@ kubectl logs <novy-pod> -n notes-dev
 - postup: `get pods` → `describe` (eventy) → `logs` → Service a endpointy
 - `rollout restart` treba vtedy, keď sa zmení niečo mimo Deploymentu, čo Pody čítajú pri štarte: ConfigMap, Secret alebo image s rovnakým tagom
 - Secret si pozerám cez `kubectl get secret -o yaml`, nie cez `edit`, aby som ho omylom nezmenil
+
+---
+
+## Krok 7: Ingress cez Traefik (`feature/ingress`)
+
+**Cieľ:** API dostupné na `http://notes.localhost` bez port-forwardu.
+
+### Klaster s mapovaním portov
+
+- do `cluster/kind-config.yaml` som control-plane uzlu pridal `extraPortMappings`: `127.0.0.1:80` → `30080` a `127.0.0.1:443` → `30443`. Vďaka `listenAddress: 127.0.0.1` je appka dostupná len z môjho PC, nie z celej siete.
+- mapovanie sa do bežiaceho klastra pridať nedá, preto som klaster zmazal a vytvoril znova (`kind delete cluster --name notes`, `kind create cluster --config ...`). Appku som nasadil podľa README a tým som zároveň overil, že README funguje od nuly.
+- `kind create` skončil chybou `port is already allocated`. Port 80 mal namapovaný kind klaster `aspecta` zo staršieho projektu. Zastavil som jeho kontajnery:
+
+```powershell
+docker stop $(docker ps -q --filter "label=io.x-k8s.kind.cluster=aspecta")
+```
+
+### Traefik
+
+```powershell
+helm repo add traefik https://traefik.github.io/charts
+helm repo update
+helm search repo traefik/traefik --versions
+helm install traefik traefik/traefik --kube-context kind-notes -n traefik --create-namespace --version 42.4.3 -f cluster/traefik-values.yaml
+```
+
+- chart `42.4.3` (Traefik v3.7.20), posledná opravná verzia pred novou major verziou 43
+- `cluster/traefik-values.yaml`: Service typu `NodePort`, `web` na 30080 a `websecure` na 30443. Predvolený `LoadBalancer` by v kinde zostal s `EXTERNAL-IP <pending>`.
+- NodePort musí byť z rozsahu 30000 až 32767, preto mapovanie z portu 80 na 30080
+- prvý `install` som spustil bez `-f`, takže vznikol `LoadBalancer` s náhodnými portami. Opravil som to cez `helm upgrade` s `-f` (revízia 2). Values treba dávať pri každom `upgrade`.
+- overenie: Service `NodePort` s `80:30080`, Pod `1/1`, IngressClass `traefik`, `http://localhost` vráti 404 od Traefiku
+
+### Ingress
+
+- `k8s/40-ingress.yaml`: `ingressClassName: traefik`, host `notes.localhost`, cesta `/` (`Prefix`), backend `notes-api:80`
+- `describe ingress` ukázal backend s IP oboch Podov na porte 8080
+
+### Overenie
+
+- `curl.exe http://notes.localhost/readyz` vráti `ready`
+- `/api/info` strieda `hostname` medzi oboma Podmi. Traefik rozkladá požiadavky na všetky endpointy, kým port-forward ide stále do jedného Podu.
+- `http://localhost` vráti 404: Traefik smeruje podľa hlavičky `Host` a pravidlo je len pre `notes.localhost`
+- `Invoke-RestMethod` na `notes.localhost` skončil `The remote name could not be resolved`. `curl.exe` a prehliadač posielajú `*.localhost` samy na `127.0.0.1`, PowerShell 5.1 sa pýta DNS vo Windowse. POST som preto poslal cez `curl.exe` s telom v súbore. Druhá možnosť je záznam v súbore `hosts`.
+
+### Problémy
+
+- Helm nebol nainštalovaný: `winget install Helm.Helm` a nové okno PowerShellu
+- `kind delete cluster notes` bez `--name` nefunguje, `kubectl config delete-cluster` zmaže len záznam v kubeconfigu, nie klaster
+- `\` na pokračovanie riadku je z bashu, v PowerShelli je to \`

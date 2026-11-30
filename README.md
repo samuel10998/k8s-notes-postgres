@@ -8,7 +8,7 @@ Kód appky v `app/` dodali vývojári. Moja časť je Dockerfile, klaster, Kuber
 
 ```
 app/       kód appky a Dockerfile
-cluster/   kind config
+cluster/   kind config a values pre Traefik
 k8s/       Kubernetes manifesty
 docs/      postup
 ```
@@ -19,7 +19,9 @@ docs/      postup
 - Docker Desktop
 - kind 0.33.0
 - kubectl 1.34
+- Helm
 - Git
+- voľné porty 80 a 443 na `127.0.0.1` (iný kind klaster s rovnakým mapovaním treba zastaviť)
 
 ## Spustenie
 
@@ -30,6 +32,11 @@ docker build --build-arg VERSION=1.0.0 -t notes-api:1.0.0 app
 # klaster a image v ňom
 kind create cluster --config cluster/kind-config.yaml
 kind load docker-image notes-api:1.0.0 --name notes
+
+# Traefik (ingress controller)
+helm repo add traefik https://traefik.github.io/charts
+helm repo update
+helm install traefik traefik/traefik -n traefik --create-namespace --version 42.4.3 -f cluster/traefik-values.yaml
 
 # nasadenie
 kubectl apply -f k8s/00-namespace.yaml
@@ -42,22 +49,27 @@ Všetky Pody majú byť `Running` a `1/1`.
 
 ## Test
 
-```powershell
-# v druhom okne, nechať otvorené
-kubectl port-forward svc/notes-api -n notes-dev 8083:80
+API je cez Ingress na `http://notes.localhost`.
 
-# v prvom okne
-curl.exe http://localhost:8083/readyz
-Invoke-RestMethod -Method Post -Uri http://localhost:8083/api/notes -ContentType "application/json" -Body '{"text":"prva poznamka"}'
-curl.exe http://localhost:8083/api/notes
+```powershell
+curl.exe http://notes.localhost/readyz
+
+# POST: telo v súbore, lebo PowerShell 5.1 kazí JSON s medzerami v argumentoch
+Set-Content -Path logs/note.json -Value '{"text":"prva poznamka"}' -Encoding ascii
+curl.exe -X POST http://notes.localhost/api/notes -H "Content-Type: application/json" --data "@logs/note.json"
+
+curl.exe http://notes.localhost/api/notes
 ```
 
-`/readyz` má vrátiť `{"status":"ready"}` a v zozname má byť uložená poznámka.
+`/readyz` má vrátiť `{"status":"ready"}` a v zozname má byť uložená poznámka. Funguje to aj v prehliadači.
+
+`Invoke-RestMethod` meno `notes.localhost` nepozná (`The remote name could not be resolved`). `curl.exe` a prehliadač ho samy pošlú na `127.0.0.1`, PowerShell sa pýta DNS vo Windowse. Ak ho chceš použiť, pridaj do `C:\Windows\System32\drivers\etc\hosts` riadok `127.0.0.1 notes.localhost` (ako správca).
 
 ## Čo je v klastri
 
 - **API:** 2 repliky, image `notes-api:1.0.0` (multi-stage, 10 MB, beží ako non-root), nastavenia z ConfigMapy a heslo zo Secretu, readiness `/readyz`, liveness `/healthz`
 - **PostgreSQL:** `postgres:16.16-trixie`, 1 replika, dáta na PVC 1 Gi
+- **Ingress:** Traefik v3.7.20 (Helm chart 42.4.3) ako NodePort 30080/30443, kind ho mapuje na `127.0.0.1:80` a `443`. Pravidlo `notes.localhost` → Service `notes-api`.
 - **klaster:** kind, 1 control-plane a 2 workery, Kubernetes 1.35.8
 
 ## Prevádzka
@@ -86,7 +98,7 @@ kubectl delete namespace notes-dev
 kind delete cluster --name notes
 ```
 
-Zmazaním namespace sa zmažú aj dáta databázy.
+Zmazaním namespace sa zmažú aj dáta databázy. Zmazanie klastra odstráni všetko vrátane Traefiku.
 
 Ak po vypnutí PC `kubectl` hlási `connection refused`, uzly klastra nebežia: `docker start notes-control-plane notes-worker notes-worker2`.
 
@@ -96,4 +108,4 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- Ingress, Helm, bezpečnosť, CI/CD
+- Helm chart pre appku (dev a prod values), bezpečnosť, CI/CD
