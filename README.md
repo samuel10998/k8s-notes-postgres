@@ -70,6 +70,15 @@ Overené v klastri:
 
 Podrobnosti sú v [docs/postup.md](docs/postup.md).
 
+## Riešenie porúch
+
+Vyskúšané tri poruchy:
+- **zlý tag image:** nový Pod v `ImagePullBackOff`, staré bežia ďalej. Oprava: `rollout undo`.
+- **zlý `targetPort` v Service:** Pody sú `Ready`, ale API cez Service neodpovedá. Oprava: správny port v Service.
+- **zlé heslo k databáze:** nový Pod `0/1`, readiness vracia 503, chyba je v logoch. Oprava: správne heslo v Secrete a `rollout restart`.
+
+Postup je v [docs/postup.md](docs/postup.md).
+
 ## Upratanie
 
 ```powershell
@@ -87,5 +96,4 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- riešenie porúch: zlý tag image, zlé heslo, zlý port
 - Ingress, Helm, bezpečnosť, CI/CD

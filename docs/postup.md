@@ -446,3 +446,62 @@ kubectl exec -n notes-dev deploy/postgres-deployment -- psql -U notes -d notes -
 - `/api/readyz` vrátil 404, správna cesta je `/readyz`
 - sledovanie s `-l app=notes-api` ukázalo len API, na databázu treba sledovať bez filtra
 - po vrátení `APP_ENV` Git hlásil zmenu: v pôvodnom súbore bola medzera na konci riadku. Súbor som vrátil cez `git restore`.
+
+---
+
+## Krok 6: riešenie porúch (`feature/troubleshooting`)
+
+**Cieľ:** zámerne pokaziť tri veci, nájsť príčinu cez kubectl a opraviť. Poruchy som robil priamo cez `kubectl`, súbory v repe som nemenil.
+
+### 1. Zlý tag image
+
+```powershell
+kubectl set image deployment/notes-api notes-api=notes-api:test -n notes-dev
+kubectl describe pod <novy-pod> -n notes-dev
+kubectl rollout history deployment/notes-api -n notes-dev
+kubectl rollout undo deployment/notes-api --to-revision=5 -n notes-dev
+```
+
+- príznak: nový Pod `0/1 ImagePullBackOff`, staré Pody bežali ďalej a API odpovedalo s `1.0.0`
+- príčina: v eventoch `pull access denied, repository does not exist`. Tag `test` v kinde nie je, a tak sa ho kubelet pokúsil stiahnuť z Docker Hubu.
+- bez výpadku: nový Pod nebol Ready, a pri `maxUnavailable: 0` rollout staré Pody nevypol, len sa zasekol
+- oprava: rollback na poslednú funkčnú revíziu. `rollout restart` by nepomohol, lebo šablóna by mala stále zlý tag.
+- opravu treba overiť na Deploymente, nie na starom Pode, ten sa počas poruchy vôbec nezmenil
+
+### 2. Zlý `targetPort` v Service
+
+```powershell
+kubectl edit svc/notes-api -n notes-dev        # targetPort 8080 -> 8000
+kubectl describe svc notes-api -n notes-dev
+kubectl port-forward svc/notes-api -n notes-dev 8084:80
+curl.exe -i localhost:8084/api/info
+```
+
+- príznak: Pody `Running 1/1`, Service má endpointy, ale API neodpovedá (`Empty reply from server`, v port-forwarde `connection refused` na 8000)
+- príčina: `describe svc` ukazuje `TargetPort: 8000`, ale `describe pod` ukazuje kontajner na `8080`
+- Pod bol aj tak Ready, lebo probes idú priamo na Pod, nie cez Service
+- oprava: `kubectl edit svc` späť na 8080, alebo `kubectl apply -f k8s/30-api.yaml`. Service nemá revízie, `rollout undo` na ňom nefunguje.
+- port-forward ide priamo do Podu, Service použije len na zistenie portu. Port-forward spustený pred poruchou preto fungoval ďalej.
+
+### 3. Zlé heslo k databáze
+
+```powershell
+kubectl edit secret notes-secret -n notes-dev  # DB_PASSWORD na iné heslo
+kubectl rollout restart deployment/notes-api -n notes-dev
+kubectl describe pod <novy-pod> -n notes-dev
+kubectl logs <novy-pod> -n notes-dev
+```
+
+- hodnoty v Secrete sú v base64: `[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("heslo"))`
+- bez reštartu sa nič nestalo, lebo premenné z `envFrom` sa čítajú len pri štarte
+- príznak: nový Pod `Running 0/1`, `RESTARTS 0`, v eventoch `Readiness probe failed: ... 503`. Staré Pody mali staré heslo a bežali ďalej.
+- `RESTARTS 0`, lebo liveness (`/healthz`) databázu nekontroluje. Proces žije, len nie je pripravený.
+- príčina: v logoch `pq: password authentication failed for user "notes"`
+- oprava: vrátiť pôvodné heslo do Secretu a znova `rollout restart`. `rollout undo` by vrátil staré Pody, ale v Secrete by zostalo zlé heslo.
+- Postgres použije `POSTGRES_PASSWORD` len pri prvej inicializácii prázdneho volume. Zmena Secretu heslo v databáze nezmení, na to treba `ALTER USER` v `psql`.
+
+### Čo si z toho beriem
+
+- postup: `get pods` → `describe` (eventy) → `logs` → Service a endpointy
+- `rollout restart` treba vtedy, keď sa zmení niečo mimo Deploymentu, čo Pody čítajú pri štarte: ConfigMap, Secret alebo image s rovnakým tagom
+- Secret si pozerám cez `kubectl get secret -o yaml`, nie cez `edit`, aby som ho omylom nezmenil
