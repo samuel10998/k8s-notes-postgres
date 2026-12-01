@@ -2,15 +2,16 @@
 
 REST API na poznámky (Go) s databázou PostgreSQL, nasadené do lokálneho kind klastra. Je to cvičné take-home zadanie na pozíciu junior DevOps.
 
-Kód appky v `app/` dodali vývojári. Moja časť je Dockerfile, klaster, Kubernetes manifesty a dokumentácia. Ako som postupoval a na aké problémy som narazil, je v [docs/postup.md](docs/postup.md).
+Kód appky v `app/` dodali vývojári. Moja časť je Dockerfile, klaster, Kubernetes manifesty, Helm chart a dokumentácia. Ako som postupoval a na aké problémy som narazil, je v [docs/postup.md](docs/postup.md).
 
 ## Štruktúra
 
 ```
-app/       kód appky a Dockerfile
-cluster/   kind config a values pre Traefik
-k8s/       Kubernetes manifesty
-docs/      postup
+app/              kód appky a Dockerfile
+cluster/          kind config a values pre Traefik
+k8s/              Kubernetes manifesty (nasadenie bez Helmu)
+helm/notes-app/   Helm chart (dev a prod)
+docs/             postup
 ```
 
 ## Požiadavky
@@ -38,45 +39,75 @@ helm repo add traefik https://traefik.github.io/charts
 helm repo update
 helm install traefik traefik/traefik -n traefik --create-namespace --version 42.4.3 -f cluster/traefik-values.yaml
 
-# nasadenie
-kubectl apply -f k8s/00-namespace.yaml
-kubectl create secret generic notes-secret --from-literal=DB_PASSWORD=<heslo> -n notes-dev
-kubectl apply -f k8s/
+# namespace a heslo k databáze (Secret nie je v charte ani v Gite)
+kubectl create namespace notes-dev
+kubectl create namespace notes-prod
+kubectl create secret generic notes-secret --from-literal=DB_PASSWORD=<heslo-dev> -n notes-dev
+kubectl create secret generic notes-secret --from-literal=DB_PASSWORD=<heslo-prod> -n notes-prod
+
+# nasadenie cez Helm
+helm install notes helm\notes-app -n notes-dev
+helm install notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
 kubectl get pods -n notes-dev
+kubectl get pods -n notes-prod
 ```
 
 Všetky Pody majú byť `Running` a `1/1`.
 
+Nasadenie bez Helmu (časť 1 zadania) je v `k8s/`: `kubectl apply -f k8s/` do namespace `notes-dev`. Nedá sa kombinovať s Helm releasom v tom istom namespace, objekty majú rovnaké mená.
+
 ## Test
 
-API je cez Ingress na `http://notes.localhost`.
+| Prostredie | Adresa | API Pody | `env` v `/api/info` |
+|---|---|---|---|
+| dev | `http://notes-dev.localhost` | 1 | `dev` |
+| prod | `http://notes.localhost` | 3 | `prod` |
 
 ```powershell
-curl.exe http://notes.localhost/readyz
+curl.exe http://notes-dev.localhost/readyz
+curl.exe http://notes-dev.localhost/api/info
 
 # POST: telo v súbore, lebo PowerShell 5.1 kazí JSON s medzerami v argumentoch
 Set-Content -Path logs/note.json -Value '{"text":"prva poznamka"}' -Encoding ascii
-curl.exe -X POST http://notes.localhost/api/notes -H "Content-Type: application/json" --data "@logs/note.json"
+curl.exe -X POST http://notes-dev.localhost/api/notes -H "Content-Type: application/json" --data "@logs/note.json"
 
-curl.exe http://notes.localhost/api/notes
+curl.exe http://notes-dev.localhost/api/notes
 ```
 
-`/readyz` má vrátiť `{"status":"ready"}` a v zozname má byť uložená poznámka. Funguje to aj v prehliadači.
+Pre prod rovnako s `notes.localhost`. Funguje to aj v prehliadači.
 
-`Invoke-RestMethod` meno `notes.localhost` nepozná (`The remote name could not be resolved`). `curl.exe` a prehliadač ho samy pošlú na `127.0.0.1`, PowerShell sa pýta DNS vo Windowse. Ak ho chceš použiť, pridaj do `C:\Windows\System32\drivers\etc\hosts` riadok `127.0.0.1 notes.localhost` (ako správca).
+`Invoke-RestMethod` mená `*.localhost` nepozná (`The remote name could not be resolved`). `curl.exe` a prehliadač ich samy pošlú na `127.0.0.1`, PowerShell sa pýta DNS vo Windowse. Ak ho chceš použiť, pridaj do `C:\Windows\System32\drivers\etc\hosts` riadky `127.0.0.1 notes.localhost` a `127.0.0.1 notes-dev.localhost` (ako správca).
+
+## Helm chart
+
+- `values.yaml` sú hodnoty pre dev, `values-prod.yaml` prepisuje len to, čím sa prod líši (3 repliky, `APP_ENV=prod`, host `notes.localhost`, PVC 2 Gi)
+- release sa v oboch prostrediach volá `notes`, objekty majú rovnaké mená a líšia sa namespacom. Pri každom príkaze treba `-n`.
+- verzia image je `appVersion` z `Chart.yaml`, tag vo values je prázdny
+- Pod API má anotáciu s hashom ConfigMapy, takže po zmene konfigurácie a `helm upgrade` sa reštartuje sám
+- PVC má `helm.sh/resource-policy: keep`, takže `helm uninstall` dáta nezmaže
+
+```powershell
+helm lint helm\notes-app
+helm template notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
+helm upgrade notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
+helm history notes -n notes-prod
+helm rollback notes <revízia> -n notes-prod
+```
+
+Pri `upgrade` prod treba vždy `-f helm/notes-app/values-prod.yaml`, inak sa použijú dev hodnoty.
 
 ## Čo je v klastri
 
-- **API:** 2 repliky, image `notes-api:1.0.0` (multi-stage, 10 MB, beží ako non-root), nastavenia z ConfigMapy a heslo zo Secretu, readiness `/readyz`, liveness `/healthz`
-- **PostgreSQL:** `postgres:16.16-trixie`, 1 replika, dáta na PVC 1 Gi
-- **Ingress:** Traefik v3.7.20 (Helm chart 42.4.3) ako NodePort 30080/30443, kind ho mapuje na `127.0.0.1:80` a `443`. Pravidlo `notes.localhost` → Service `notes-api`.
+- **API:** image `notes-api:1.0.0` (multi-stage, 10 MB, beží ako non-root), nastavenia z ConfigMapy a heslo zo Secretu, readiness `/readyz`, liveness `/healthz`. Dev 1 replika, prod 3.
+- **PostgreSQL:** `postgres:16.16-trixie`, 1 replika, dáta na PVC (dev 1 Gi, prod 2 Gi)
+- **Ingress:** Traefik v3.7.20 (Helm chart 42.4.3) ako NodePort 30080/30443, kind ho mapuje na `127.0.0.1:80` a `443`
 - **klaster:** kind, 1 control-plane a 2 workery, Kubernetes 1.35.8
 
 ## Prevádzka
 
-Overené v klastri:
+Overené v klastri (na nasadení z `k8s/`):
 - škálovanie a update na novú verziu bez výpadku, rollback na predchádzajúcu (`kubectl scale`, `set image`, `rollout undo`)
-- zmena ConfigMapy sa prejaví až po `kubectl rollout restart`
+- zmena ConfigMapy sa bez checksum anotácie prejaví až po `kubectl rollout restart`
 - zmazaný Pod hneď nahradí ReplicaSet
 - dáta prežijú reštart aj zmazanie Deploymentu databázy, lebo PVC je v samostatnom súbore
 
@@ -89,16 +120,20 @@ Vyskúšané tri poruchy:
 - **zlý `targetPort` v Service:** Pody sú `Ready`, ale API cez Service neodpovedá. Oprava: správny port v Service.
 - **zlé heslo k databáze:** nový Pod `0/1`, readiness vracia 503, chyba je v logoch. Oprava: správne heslo v Secrete a `rollout restart`.
 
+Traefik vracia `no available server` (503), keď Service nemá žiadny Ready Pod, napríklad hneď po štarte klastra alebo inštalácii.
+
 Postup je v [docs/postup.md](docs/postup.md).
 
 ## Upratanie
 
 ```powershell
-kubectl delete namespace notes-dev
+helm uninstall notes -n notes-dev
+helm uninstall notes -n notes-prod
+kubectl delete namespace notes-dev notes-prod
 kind delete cluster --name notes
 ```
 
-Zmazaním namespace sa zmažú aj dáta databázy. Zmazanie klastra odstráni všetko vrátane Traefiku.
+`helm uninstall` nechá PVC s dátami a Secret. Zmažú sa až so zmazaním namespace. Zmazanie klastra odstráni všetko vrátane Traefiku.
 
 Ak po vypnutí PC `kubectl` hlási `connection refused`, uzly klastra nebežia: `docker start notes-control-plane notes-worker notes-worker2`.
 
@@ -108,4 +143,5 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- Helm chart pre appku (dev a prod values), bezpečnosť, CI/CD
+- bezpečnosť: NetworkPolicy, ServiceAccount a RBAC, securityContext
+- CI/CD: GitHub Actions a Argo CD

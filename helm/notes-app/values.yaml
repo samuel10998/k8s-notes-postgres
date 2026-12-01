@@ -1,0 +1,38 @@
+#dev
+#configmapa:
+config:
+  appEnv: "dev"
+
+#postgres:
+postgres:
+  storage: 1Gi
+  image: postgres:16.16-trixie
+  resources: 
+    requests:
+      cpu: "250m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+#Secret:
+secretName: notes-secret
+
+#api:
+api:
+  replicas: 1
+  image:
+    repository: notes-api
+    tag: ""
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+
+#ingress:
+ingress:
+  enabled: true
+  className: traefik
+  host: notes-dev.localhost

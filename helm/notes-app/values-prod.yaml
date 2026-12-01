@@ -1,0 +1,16 @@
+#prod
+#api
+api:
+  replicas: 3
+
+#configmap
+config:
+  appEnv: "prod"
+
+#ingress
+ingress: 
+  host: notes.localhost
+
+#postgres
+postgres:
+  storage: 2Gi
