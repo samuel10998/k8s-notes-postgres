@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+  namespace: {{ .Release.Namespace }}
+data:
+  APP_ENV: {{ .Values.config.appEnv | quote }}
+  DB_HOST: {{ .Release.Name }}-postgres
+  DB_PORT: "5432"
+  DB_NAME: notes
+  DB_USER: notes
+  DB_SSLMODE: disable

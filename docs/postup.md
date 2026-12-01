@@ -554,3 +554,78 @@ helm install traefik traefik/traefik --kube-context kind-notes -n traefik --crea
 - Helm nebol nainštalovaný: `winget install Helm.Helm` a nové okno PowerShellu
 - `kind delete cluster notes` bez `--name` nefunguje, `kubectl config delete-cluster` zmaže len záznam v kubeconfigu, nie klaster
 - `\` na pokračovanie riadku je z bashu, v PowerShelli je to \`
+
+---
+
+## Krok 8: Helm chart (`feature/helm`)
+
+**Cieľ:** jeden Helm chart pre celú appku, nasadený ako dev a prod v tom istom klastri.
+
+### Chart
+
+- štruktúru som si pozrel na ukážkovom charte z `helm create` v `logs/` a do repa som ho nedal
+- `helm/notes-app/`: `Chart.yaml`, `values.yaml`, `values-prod.yaml` a `templates/` s manifestmi z `k8s/` okrem namespace
+- `version: 0.1.0` je verzia chartu, `appVersion: "1.0.0"` je verzia appky a zároveň predvolený tag image
+- namespace je v šablónach z `.Release.Namespace` a mená z mena release: `<release>-config`, `-pvc`, `-postgres`, `-api`. Všetky odkazy musia sedieť: `DB_HOST`, `configMapRef`, `configMapKeyRef`, `claimName`, backend Ingressu.
+- do values išlo len to, čo sa medzi prostrediami mení alebo čo chcem nastavovať: `config.appEnv`, `postgres` (storage, image, resources), `secretName`, `api` (replicas, image, resources), `ingress` (enabled, className, host)
+- použitá syntax: `.Values`, `default .Chart.AppVersion` pri tagu, `toYaml | nindent 12` pri resources, `quote` pri `APP_ENV`, `if` okolo Ingressu
+- `values.yaml` sú dev hodnoty, `values-prod.yaml` obsahuje len rozdiely: 3 repliky, `prod`, `notes.localhost`, 2 Gi. Helm ich spojí.
+- Secret v charte nie je, chart sa naň odkazuje menom z values
+
+### Chyby pri šablónach
+
+- zabudnuté staré mená (`notes-config`, `notes-pvc`) a namespace natvrdo v jednej Service
+- meno portu v Service s menom release malo 18 znakov, limit je 15
+- tag bez `default` by dal image `notes-api:` s prázdnym tagom (`InvalidImageName`)
+- `resources` API brali hodnoty zo skupiny `postgres`
+- `{{ }}` vo `values.yaml` nefunguje, values nie sú šablóna
+
+### Overenie a nasadenie
+
+```powershell
+helm lint helm\notes-app
+helm template notes helm\notes-app -n notes-dev
+helm template notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
+helm install notes helm\notes-app -n notes-dev --dry-run=server
+helm install notes helm\notes-app -n notes-dev
+helm install notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
+```
+
+- pred inštaláciou som zmazal namespace `notes-dev` s objektmi z `kubectl apply`. Mali rovnaké mená a Helm by ich neprevzal (`invalid ownership metadata`). Potom som vytvoril oba namespace a Secrety.
+- kľúč v Secrete musí byť `DB_PASSWORD`. S `--from-literal=heslo=...` by Postgres skončil v `CreateContainerConfigError` a API v `CrashLoopBackOff`.
+- release sa v oboch namespace volá `notes`, takže objekty majú rovnaké mená a pri každom príkaze treba `-n`
+- výsledok: `notes-dev.localhost` vracia `env: dev` (1 Pod), `notes.localhost` vracia `env: prod` (3 Pody)
+- API má v dev, prod aj pri `kubectl apply` rovnaký hash `6d9c8ddf6f`. Šablóna Podu je rovnaká, prostredia sa líšia len obsahom ConfigMapy.
+
+### Upgrade a rollback
+
+```powershell
+kind load docker-image notes-api:1.1.0 --name notes
+helm upgrade notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
+helm history notes -n notes-prod
+helm rollback notes 1 -n notes-prod
+```
+
+- s tagom `1.1.0` vo `values-prod.yaml` prebehol rolling update po jednom Pode a `/api/info` vrátil `1.1.0`
+- `rollback` vrátil `1.0.0` a vznikla nová revízia, ako pri `rollout undo`
+- rollback nemení súbory: vo `values-prod.yaml` zostal `1.1.0` a klaster bežal na `1.0.0`, čiže drift. Tag som zo súboru zmazal.
+- `APP VERSION` v `helm history` je z `Chart.yaml`, nie z tagu. Pri novej verzii appky treba zvýšiť `appVersion`.
+- `upgrade` bez `-f` by použil dev hodnoty z `values.yaml`
+
+### Checksum ConfigMapy
+
+- do šablóny Podu API som pridal anotáciu `checksum/config` s hashom vyrenderovanej ConfigMapy
+- po zmene `appEnv` a `helm upgrade` sa Pod API vymenil sám, bez `rollout restart`
+- do Postgresu som ju nedal, ConfigMapu používa len pri prvej inicializácii
+
+### Uninstall a dáta
+
+- `helm uninstall` zmazal všetko, čo vytvoril Helm, aj PVC s dátami. Zostal Secret a namespace, tie som vytvoril cez `kubectl`.
+- s anotáciou `helm.sh/resource-policy: keep` na PVC zostal disk aj po uninstalle. Nový `install` si ho prevzal a poznámky prežili.
+- kým Pody po inštalácii neboli Ready, Traefik vracal `no available server`
+
+### Problémy
+
+- `kind load notes-api:1.1.0 -n notes-prod`: chýbal `docker-image` a image sa nahráva do klastra (`--name notes`), nie do namespace
+- `helm upgrade` bez chartu skončí chybou, že čaká 2 argumenty
+- po reštarte PC vracal Traefik 404 a 503, kým Pody neboli Ready
