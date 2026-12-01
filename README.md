@@ -85,6 +85,7 @@ Pre prod rovnako s `notes.localhost`. Funguje to aj v prehliadači.
 - verzia image je `appVersion` z `Chart.yaml`, tag vo values je prázdny
 - Pod API má anotáciu s hashom ConfigMapy, takže po zmene konfigurácie a `helm upgrade` sa reštartuje sám
 - PVC má `helm.sh/resource-policy: keep`, takže `helm uninstall` dáta nezmaže
+- Pody bežia pod ServiceAccountom `notes-app` bez tokenu a chart vytvára aj účet `notes-viewer` len na čítanie (viac v sekcii Bezpečnosť)
 
 ```powershell
 helm lint helm\notes-app
@@ -95,6 +96,18 @@ helm rollback notes <revízia> -n notes-prod
 ```
 
 Pri `upgrade` prod treba vždy `-f helm/notes-app/values-prod.yaml`, inak sa použijú dev hodnoty.
+
+## Bezpečnosť
+
+- **ServiceAccount `notes-app`** pre API aj Postgres s `automountServiceAccountToken: false`. Appka API Kubernetesu nepoužíva, takže v Podoch nie je žiadny token.
+- **`notes-viewer`** (ServiceAccount, Role a RoleBinding) smie vo svojom namespace len čítať Pody, ich logy a Deploymenty. Secrety nevidí, nič nezmaže a do druhého prostredia sa nedostane.
+
+```powershell
+kubectl auth can-i get pods -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer      # yes
+kubectl auth can-i delete pods -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer   # no
+kubectl auth can-i get secrets -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer   # no
+kubectl logs deploy/notes-api -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer
+```
 
 ## Čo je v klastri
 
@@ -143,5 +156,5 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- bezpečnosť: NetworkPolicy, ServiceAccount a RBAC, securityContext
+- bezpečnosť: NetworkPolicy (k databáze len API), securityContext
 - CI/CD: GitHub Actions a Argo CD
