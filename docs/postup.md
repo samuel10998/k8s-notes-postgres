@@ -629,3 +629,44 @@ helm rollback notes 1 -n notes-prod
 - `kind load notes-api:1.1.0 -n notes-prod`: chýbal `docker-image` a image sa nahráva do klastra (`--name notes`), nie do namespace
 - `helm upgrade` bez chartu skončí chybou, že čaká 2 argumenty
 - po reštarte PC vracal Traefik 404 a 503, kým Pody neboli Ready
+
+---
+
+## Krok 9: ServiceAccount a RBAC (`feature/security`)
+
+**Cieľ:** Pody appky bez zbytočného tokenu do API Kubernetesu a účet, ktorý smie len čítať.
+
+### Pôvodný stav
+
+- Pody bežali pod ServiceAccountom `default` a v `Mounts` mali token v `/var/run/secrets/kubernetes.io/serviceaccount`
+- `kubectl auth can-i --list -n notes-dev --as=system:serviceaccount:notes-dev:default` ukázal len `self...reviews` a discovery URL (`/api`, `/version`...), žiadne zdroje
+- appka API Kubernetesu nepoužíva, takže token v Pode len zbytočne zvyšuje riziko. Keby niekto pridelil Role účtu `default`, dostal by ju každý Pod v namespace.
+
+### ServiceAccount pre appku
+
+- `templates/serviceaccount.yaml`: ServiceAccount `<release>-app` s `automountServiceAccountToken: false`. Pole je na najvyššej úrovni, ServiceAccount nemá `spec`.
+- API aj Postgres majú `serviceAccountName` v `spec` šablóny Podu. Patrí do `spec` Podu, nie Deploymentu.
+- po `helm upgrade`: `Service Account: notes-app`, `Mounts: <none>` a appka je normálne Ready
+
+### Viewer
+
+- `templates/rbac.yaml`: ServiceAccount, Role a RoleBinding, všetky s menom `<release>-viewer`
+- Role povoľuje `get`, `list`, `watch` na `pods` a `pods/log` (apiGroup `""`, teda základná skupina) a na `deployments` (apiGroup `apps`)
+- `pods/log` je samostatný zdroj. Bez neho by `kubectl logs` neprešiel.
+- v `subjects` má ServiceAccount `namespace`, User má `apiGroup` a namespace nemá. `roleRef` sa po vytvorení nedá zmeniť.
+
+```powershell
+kubectl auth can-i get pods -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer      # yes
+kubectl auth can-i delete pods -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer   # no
+kubectl auth can-i get secrets -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer   # no
+kubectl auth can-i get pods -n notes-prod --as=system:serviceaccount:notes-dev:notes-viewer     # no
+```
+
+- `get pods` a `logs` s `--as` fungovali, `get secrets` skončil `Forbidden` s údajmi, kto, aké sloveso, aký zdroj a v ktorom namespace
+- Role platí len vo svojom namespace. Do `notes-prod` sa viewer z `notes-dev` nedostane, prod má vlastného viewera.
+
+### Problémy
+
+- `can-i --list` bez `--as` ukázal moje oprávnenia (admin kindu, `*.*`), nie ServiceAccountu
+- v prvej verzii RoleBindingu boli `subjects` typu `User` zo zoznamu `rbac.viewers`, ktorý vo values nebol. Helm by skončil chybou `nil pointer` a ServiceAccount `notes-viewer` by nemal žiadne práva.
+- RoleBindingu chýbal `namespace`. Helm by ho pri inštalácii doplnil, ale v ostatných šablónach ho mám.
