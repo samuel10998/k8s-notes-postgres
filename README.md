@@ -101,12 +101,21 @@ Pri `upgrade` prod treba vždy `-f helm/notes-app/values-prod.yaml`, inak sa pou
 
 - **ServiceAccount `notes-app`** pre API aj Postgres s `automountServiceAccountToken: false`. Appka API Kubernetesu nepoužíva, takže v Podoch nie je žiadny token.
 - **`notes-viewer`** (ServiceAccount, Role a RoleBinding) smie vo svojom namespace len čítať Pody, ich logy a Deploymenty. Secrety nevidí, nič nezmaže a do druhého prostredia sa nedostane.
+- **NetworkPolicy:** v namespace je všetok prichádzajúci prenos zakázaný. K Postgresu sa dostane len API (5432), k API len Traefik (8080). Iné Pody, ani z druhého prostredia, sa k databáze nedostanú.
+- **securityContext:** API beží ako UID 10001, Postgres ako 999, oba bez root práv, s read-only súborovým systémom, bez Linux capabilities a so seccomp profilom `RuntimeDefault`. Postgres má na zápis len PVC a dva `emptyDir` (`/var/run/postgresql`, `/tmp`).
 
 ```powershell
 kubectl auth can-i get pods -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer      # yes
 kubectl auth can-i delete pods -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer   # no
 kubectl auth can-i get secrets -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer   # no
 kubectl logs deploy/notes-api -n notes-dev --as=system:serviceaccount:notes-dev:notes-viewer
+
+# databáza z iného Podu: má vrátiť "no response"
+kubectl run pgtest --rm -it --restart=Never --image=postgres:16.16-trixie -n notes-dev -- pg_isready -h notes-postgres -p 5432 -t 5
+
+# kontajner API: uid=10001 a zápis zakázaný
+kubectl exec deploy/notes-api -n notes-dev -- id
+kubectl exec deploy/notes-api -n notes-dev -- touch /app/test
 ```
 
 ## Čo je v klastri
@@ -133,7 +142,7 @@ Vyskúšané tri poruchy:
 - **zlý `targetPort` v Service:** Pody sú `Ready`, ale API cez Service neodpovedá. Oprava: správny port v Service.
 - **zlé heslo k databáze:** nový Pod `0/1`, readiness vracia 503, chyba je v logoch. Oprava: správne heslo v Secrete a `rollout restart`.
 
-Traefik vracia `no available server` (503), keď Service nemá žiadny Ready Pod, napríklad hneď po štarte klastra alebo inštalácii.
+Traefik vracia `no available server` (503), keď Service nemá žiadny Ready Pod, napríklad hneď po štarte klastra alebo inštalácii. `504 Gateway Timeout` znamená, že Pod neodpovedal, napríklad keď prenos blokuje NetworkPolicy.
 
 Postup je v [docs/postup.md](docs/postup.md).
 
@@ -156,5 +165,4 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- bezpečnosť: NetworkPolicy (k databáze len API), securityContext
-- CI/CD: GitHub Actions a Argo CD
+- CI/CD: GitHub Actions (build a push image) a Argo CD (nasadenie chartu z Gitu)
