@@ -670,3 +670,68 @@ kubectl auth can-i get pods -n notes-prod --as=system:serviceaccount:notes-dev:n
 - `can-i --list` bez `--as` ukázal moje oprávnenia (admin kindu, `*.*`), nie ServiceAccountu
 - v prvej verzii RoleBindingu boli `subjects` typu `User` zo zoznamu `rbac.viewers`, ktorý vo values nebol. Helm by skončil chybou `nil pointer` a ServiceAccount `notes-viewer` by nemal žiadne práva.
 - RoleBindingu chýbal `namespace`. Helm by ho pri inštalácii doplnil, ale v ostatných šablónach ho mám.
+
+---
+
+## Krok 10: NetworkPolicy a securityContext (`feature/hardening`)
+
+**Cieľ:** k Podom sa dostane len to, čo musí, a kontajnery bežia s čo najmenšími právami.
+
+### NetworkPolicy
+
+Pred zmenou sa k dev databáze dostal ktokoľvek v klastri, aj Pod z `notes-prod`:
+
+```powershell
+kubectl run pgtest --rm -it --restart=Never --image=postgres:16.16-trixie -n notes-dev -- pg_isready -h notes-postgres -p 5432 -t 5
+kubectl run pgtest --rm -it --restart=Never --image=postgres:16.16-trixie -n notes-prod -- pg_isready -h notes-postgres.notes-dev -p 5432 -t 5
+```
+
+Obe odpovedali `accepting connections`.
+
+`templates/networkpolicy.yaml` obsahuje tri politiky:
+
+| Politika | Na koho (`podSelector`) | Kto smie dnu |
+|---|---|---|
+| `<release>-default-deny` | všetky Pody (`{}`) | nikto |
+| `<release>-allow-api-to-postgres` | Postgres | Pody API, TCP 5432 |
+| `<release>-allow-traefik-to-api` | API | namespace `traefik` (`kubernetes.io/metadata.name`), TCP 8080 |
+
+Najprv som nasadil len default deny, aby som videl, čo sa zablokuje:
+- `notes-dev.localhost` vrátil po 30 sekundách **504 Gateway Timeout**. Politika pakety zahodí, Traefik nedostane odpoveď a čaká.
+- `pgtest` skončil v stave `Error` s `no response`
+- starý Pod API zostal Ready, lebo spojenie s databázou vzniklo pred politikou a readiness ho každých 10 sekúnd udržiavala. Nový Pod API sa už nepripojil a zostal `0/1`.
+- probes z kubeletu politika neblokuje
+
+Po pridaní dvoch povoľujúcich politík sa nový Pod API sám pripojil, `notes-dev.localhost` fungoval a `pgtest` z dev aj prod dostal `no response`.
+
+Na čo si dať pozor:
+- v politike je port **kontajnera** (8080), nie Service (80)
+- `podSelector` a `namespaceSelector` v jednej položke `from` znamenajú „a zároveň“, v dvoch položkách „alebo“
+
+Chyby, ktoré Traefik vracia pri probléme za ním:
+
+| Kód | Význam |
+|---|---|
+| 502 Bad Gateway | spojenie s Podom odmietnuté, napríklad zlý port |
+| 503 no available server | Service nemá žiadny Ready Pod |
+| 504 Gateway Timeout | Pod neodpovedal včas, často sieťové blokovanie |
+
+### securityContext
+
+**API:**
+- Pod: `runAsNonRoot: true`, `runAsUser` a `runAsGroup` 10001 (ako v Dockerfile), `seccompProfile: RuntimeDefault`
+- kontajner: `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`
+- `kubectl exec deploy/notes-api -n notes-dev -- id` vrátil `uid=10001(appuser)`, `touch /app/test` skončil `Read-only file system` a appka fungovala ďalej
+
+**Postgres:**
+- rovnaké nastavenia s používateľom a skupinou 999 (`postgres` v oficiálnom image)
+- Pod skončil v `CrashLoopBackOff`. `logs --previous` vrátil `unable to retrieve container logs`, lebo pri rýchlych reštartoch bola predchádzajúca inštancia už upratatá. `describe` ukázal `Exit Code: 1` a v logoch aktuálnej inštancie bolo:
+  `FATAL: could not create lock file "/var/run/postgresql/.s.PGSQL.5432.lock": Read-only file system`
+- oprava: dva `emptyDir` volume pripojené na `/var/run/postgresql` a `/tmp`
+- potom Postgres naštartoval a poznámky na PVC zostali. Hláška entrypointu o `chmod` je neškodná.
+
+### Problémy
+
+- `emptyDir` v `volumes` bez `volumeMounts` nestačí, kontajner ho nevidí
+- tabulátor za hodnotou v YAML-e, radšej nikdy
+
