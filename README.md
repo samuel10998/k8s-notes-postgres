@@ -2,15 +2,16 @@
 
 REST API na poznámky (Go) s databázou PostgreSQL, nasadené do lokálneho kind klastra. Je to cvičné take-home zadanie na pozíciu junior DevOps.
 
-Kód appky v `app/` dodali vývojári. Moja časť je Dockerfile, klaster, Kubernetes manifesty, Helm chart a dokumentácia. Ako som postupoval a na aké problémy som narazil, je v [docs/postup.md](docs/postup.md).
+Kód appky v `app/` dodali vývojári. Moja časť je Dockerfile, klaster, Kubernetes manifesty, Helm chart, nasadzovanie cez Argo CD a dokumentácia. Ako som postupoval a na aké problémy som narazil, je v [docs/postup.md](docs/postup.md).
 
 ## Štruktúra
 
 ```
 app/              kód appky a Dockerfile
-cluster/          kind config a values pre Traefik
+cluster/          kind config, values pre Traefik a Argo CD
 k8s/              Kubernetes manifesty (nasadenie bez Helmu)
 helm/notes-app/   Helm chart (dev a prod)
+argocd/           Argo CD Applications (dev a prod)
 docs/             postup
 ```
 
@@ -39,22 +40,33 @@ helm repo add traefik https://traefik.github.io/charts
 helm repo update
 helm install traefik traefik/traefik -n traefik --create-namespace --version 42.4.3 -f cluster/traefik-values.yaml
 
+# Argo CD
+helm repo add argo https://argoproj.github.io/argo-helm
+helm install argocd argo/argo-cd -n argocd --create-namespace --version 10.20.4 -f cluster/argocd-values.yaml
+
 # namespace a heslo k databáze (Secret nie je v charte ani v Gite)
 kubectl create namespace notes-dev
 kubectl create namespace notes-prod
 kubectl create secret generic notes-secret --from-literal=DB_PASSWORD=<heslo-dev> -n notes-dev
 kubectl create secret generic notes-secret --from-literal=DB_PASSWORD=<heslo-prod> -n notes-prod
 
-# nasadenie cez Helm
-helm install notes helm\notes-app -n notes-dev
-helm install notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
-kubectl get pods -n notes-dev
-kubectl get pods -n notes-prod
+# appky: odteraz ich nasadzuje Argo CD z vetvy main
+kubectl apply -f argocd/
+kubectl get applications -n argocd
 ```
 
-Všetky Pody majú byť `Running` a `1/1`.
+Obe appky majú byť po chvíli `Synced` a `Healthy`.
 
-Nasadenie bez Helmu (časť 1 zadania) je v `k8s/`: `kubectl apply -f k8s/` do namespace `notes-dev`. Nedá sa kombinovať s Helm releasom v tom istom namespace, objekty majú rovnaké mená.
+Argo CD UI je na `http://argocd.localhost`, používateľ `admin`. Počiatočné heslo:
+
+```powershell
+$p = kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}"
+[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p))
+```
+
+Po prihlásení heslo zmeň (User Info → Update Password, 8 až 32 znakov) a počiatočný Secret zmaž: `kubectl delete secret argocd-initial-admin-secret -n argocd`.
+
+Nasadenie bez Argo CD: chart cez `helm install notes helm\notes-app -n notes-dev` (prod s `-f helm/notes-app/values-prod.yaml`), alebo obyčajné manifesty z časti 1 cez `kubectl apply -f k8s/`. V jednom namespace sa spôsoby nedajú kombinovať, objekty majú rovnaké mená.
 
 ## Test
 
@@ -83,19 +95,38 @@ Pre prod rovnako s `notes.localhost`. Funguje to aj v prehliadači.
 - `values.yaml` sú hodnoty pre dev, `values-prod.yaml` prepisuje len to, čím sa prod líši (3 repliky, `APP_ENV=prod`, host `notes.localhost`, PVC 2 Gi)
 - release sa v oboch prostrediach volá `notes`, objekty majú rovnaké mená a líšia sa namespacom. Pri každom príkaze treba `-n`.
 - verzia image je `appVersion` z `Chart.yaml`, tag vo values je prázdny
-- Pod API má anotáciu s hashom ConfigMapy, takže po zmene konfigurácie a `helm upgrade` sa reštartuje sám
-- PVC má `helm.sh/resource-policy: keep`, takže `helm uninstall` dáta nezmaže
+- Pod API má anotáciu s hashom ConfigMapy, takže sa po zmene konfigurácie reštartuje sám
+- PVC má `helm.sh/resource-policy: keep` a `argocd.argoproj.io/sync-options: Prune=false`, takže ho nezmaže ani `helm uninstall`, ani Argo CD
 - Pody bežia pod ServiceAccountom `notes-app` bez tokenu a chart vytvára aj účet `notes-viewer` len na čítanie (viac v sekcii Bezpečnosť)
+
+Kontrola chartu pred PR:
 
 ```powershell
 helm lint helm\notes-app
 helm template notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
-helm upgrade notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
-helm history notes -n notes-prod
-helm rollback notes <revízia> -n notes-prod
 ```
 
-Pri `upgrade` prod treba vždy `-f helm/notes-app/values-prod.yaml`, inak sa použijú dev hodnoty.
+## Nasadzovanie (Argo CD)
+
+Argo CD sleduje vetvu `main`, cestu `helm/notes-app` a nasadzuje dva `Application` z `argocd/`:
+
+| Application | Namespace | Values |
+|---|---|---|
+| `notes-dev` | `notes-dev` | `values.yaml` |
+| `notes-prod` | `notes-prod` | `values-prod.yaml` |
+
+- obe majú `releaseName: notes`, aby sa mená objektov nezmenili
+- automatická synchronizácia s `prune` a `selfHeal`
+
+Ako sa mení nasadenie:
+- **zmena:** úprava chartu alebo values, PR, merge do `main`. Argo ju nasadí do 3 minút, hneď po kliknutí na Refresh v UI.
+- **rollback:** `git revert` zlého commitu, PR, merge
+- **ručné zmeny v klastri** (`kubectl scale`, `edit`) Argo do pár sekúnd vráti podľa Gitu
+- `helm upgrade` ani `kubectl apply` na appku už nepoužívať, vznikol by druhý vlastník objektov
+
+```powershell
+kubectl get applications -n argocd
+```
 
 ## Bezpečnosť
 
@@ -122,7 +153,8 @@ kubectl exec deploy/notes-api -n notes-dev -- touch /app/test
 
 - **API:** image `notes-api:1.0.0` (multi-stage, 10 MB, beží ako non-root), nastavenia z ConfigMapy a heslo zo Secretu, readiness `/readyz`, liveness `/healthz`. Dev 1 replika, prod 3.
 - **PostgreSQL:** `postgres:16.16-trixie`, 1 replika, dáta na PVC (dev 1 Gi, prod 2 Gi)
-- **Ingress:** Traefik v3.7.20 (Helm chart 42.4.3) ako NodePort 30080/30443, kind ho mapuje na `127.0.0.1:80` a `443`
+- **Ingress:** Traefik v3.7.20 (Helm chart 42.4.3) ako NodePort 30080/30443, kind ho mapuje na `127.0.0.1:80` a `443`. Do stavu Ingressov zapisuje adresu `127.0.0.1`, inak by ich Argo CD považovalo za `Progressing`.
+- **Argo CD:** v3.6.4 (Helm chart 10.20.4) v namespace `argocd`, UI cez Traefik na `argocd.localhost`
 - **klaster:** kind, 1 control-plane a 2 workery, Kubernetes 1.35.8
 
 ## Prevádzka
@@ -149,13 +181,13 @@ Postup je v [docs/postup.md](docs/postup.md).
 ## Upratanie
 
 ```powershell
-helm uninstall notes -n notes-dev
-helm uninstall notes -n notes-prod
+kubectl delete -f argocd/
 kubectl delete namespace notes-dev notes-prod
+helm uninstall argocd -n argocd
 kind delete cluster --name notes
 ```
 
-`helm uninstall` nechá PVC s dátami a Secret. Zmažú sa až so zmazaním namespace. Zmazanie klastra odstráni všetko vrátane Traefiku.
+Zmazanie `Application` objekty appky v klastri nechá, zmažú sa až so zmazaním namespace (aj PVC s dátami a Secret). Zmazanie klastra odstráni všetko vrátane Traefiku a Argo CD.
 
 Ak po vypnutí PC `kubectl` hlási `connection refused`, uzly klastra nebežia: `docker start notes-control-plane notes-worker notes-worker2`.
 
@@ -165,4 +197,4 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- CI/CD: GitHub Actions (build a push image) a Argo CD (nasadenie chartu z Gitu)
+- CI: GitHub Actions zbuildí image a pushne ho do GHCR, novú verziu potom nasadí Argo CD cez zmenu v Gite

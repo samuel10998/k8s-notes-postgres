@@ -735,3 +735,52 @@ Chyby, ktoré Traefik vracia pri probléme za ním:
 - `emptyDir` v `volumes` bez `volumeMounts` nestačí, kontajner ho nevidí
 - tabulátor za hodnotou v YAML-e, radšej nikdy
 
+---
+
+## Krok 11: Argo CD (`feature/argocd`)
+
+**Cieľ:** appku nenasadzovať ručne cez `helm upgrade`, ale cez Git. Argo CD v klastri sleduje vetvu `main` a udržiava klaster podľa nej.
+
+### Inštalácia
+
+```powershell
+helm search repo argo/argo-cd --versions
+helm show values argo/argo-cd --version 10.20.4 | Out-File -Encoding utf8 logs/argocd-default-values.yaml
+helm install argocd argo/argo-cd --version 10.20.4 -n argocd --create-namespace -f cluster/argocd-values.yaml
+```
+
+- chart `10.20.4` (Argo CD v3.6.4), najnovšia opravná verzia riady 10.x, nie čerstvá major verzia
+- `cluster/argocd-values.yaml`: `global.domain: argocd.localhost`, `configs.params."server.insecure": true` (HTTP, TLS by riešil Ingress) a `server.ingress` s triedou `traefik`
+- 7 Podov: application-controller (porovnáva Git s klastrom, StatefulSet), repo-server (renderuje chart), server (API a UI), applicationset-controller, dex, notifications a redis
+- nové CRD: `applications`, `applicationsets` a `appprojects` (`argoproj.io`). CRD a controller spolu tvoria operátor.
+- heslo `admin` je v Secrete `argocd-initial-admin-secret`. `base64 -d` z návodu v PowerShelli nie je, dekódoval som ho cez `[Convert]::FromBase64String`. Heslo som zmenil (8 až 32 znakov) a Secret zmazal.
+
+### Odovzdanie appky Argu
+
+- na PVC som pridal `argocd.argoproj.io/sync-options: Prune=false`, aby ho Argo nezmazalo ani pri omylom zmazanej šablóne. Mergol som to do `main` skôr, ako som Argo zapol, lebo Argo číta `main`.
+- `helm uninstall notes` v oboch namespace: PVC (vďaka `keep`), Secrety aj namespace zostali
+- `argocd/notes-dev.yaml` a `argocd/notes-prod.yaml`: `Application` v namespace `argocd`, `source` (repo, `main`, `helm/notes-app`), `destination` (`https://kubernetes.default.svc` a namespace appky) a `syncPolicy.automated` s `prune` a `selfHeal`
+- `helm.releaseName: notes`, inak by Argo použilo meno `Application` a všetky objekty by sa premenovali, aj PVC
+- `valueFiles` je zoznam a cesta je relatívna k `path`, teda len `values-prod.yaml`
+- `kubectl apply -f argocd/` je jediný ručný krok, ďalej nasadzuje Argo
+
+### Ingress zostal Progressing
+
+- obe appky boli `Synced`, ale `Progressing`. V UI bol žltý len Ingress.
+- Argo považuje Ingress za zdravý, až keď má v stave adresu. Traefik je za NodePort Service, ktorá žiadnu nemá, preto bol `ADDRESS` prázdny.
+- oprava v `cluster/traefik-values.yaml`: `providers.kubernetesIngress.publishedService.enabled: false` a `ingressEndpoint.ip: "127.0.0.1"`, potom `helm upgrade traefik`
+- všetky Ingressy dostali `ADDRESS 127.0.0.1` a appky prešli na `Healthy`
+- Argo si prevzalo pôvodné PVC (vek 2 dni) a dev poznámky prežili
+
+### GitOps v praxi
+
+- **zmena cez Git:** `values-prod.yaml` 3 → 2 repliky, PR, merge, Refresh. Argo do pár sekúnd jeden Pod API zmazalo. `notes-dev` sa nesynchronizoval, jeho manifest sa nezmenil.
+- **selfHeal:** `kubectl scale deployment notes-api -n notes-prod --replicas=5`. Nové Pody Argo zmazalo do sekundy, ešte v stave `ContainerCreating`.
+- **rollback:** `git revert --no-edit eb67547`, PR, merge. Argo vrátilo 3 repliky a v histórii zostala zmena aj jej vrátenie.
+
+### Problémy
+
+- commit som spravil na `main` namiesto vetvy. Push zlyhal, takže bol len lokálne. Opravil som to cez `git branch feature/argocd`, `git reset --hard origin/main` a `git switch feature/argocd`.
+- `helm install argocd argo/argocd`: zlé meno chartu, chýbalo `--create-namespace` aj `-f`
+- `valueFiles` ako reťazec namiesto zoznamu
+- transcript do `.logs/` namiesto `./logs/`. `.logs` nie je v `.gitignore` a log by sa dostal do repa.
