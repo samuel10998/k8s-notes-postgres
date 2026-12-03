@@ -6,3 +6,9 @@ ports:
     nodePort: 30080
   websecure:
     nodePort: 30443
+providers:                          # NOVÉ
+  kubernetesIngress:
+    publishedService:
+      enabled: false                # nekopírovať stav z vlastnej Service, NodePort žiadnu adresu nemá
+    ingressEndpoint:
+      ip: "127.0.0.1"               # túto adresu zapíš do stavu každého Ingressu

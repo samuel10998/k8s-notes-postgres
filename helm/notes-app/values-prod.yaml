@@ -1,7 +1,7 @@
 #prod
 #api
 api:
-  replicas: 3
+  replicas: 2
 
 #configmap
 config:
