@@ -1,0 +1,53 @@
+name: build
+
+on:
+  pull_request:
+    paths:
+      - "app/**"
+      - ".github/workflows/build.yaml"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/samuel10998/notes-api
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # 1. Stiahnutie repozitára
+      - name: Repo checkout
+        uses: actions/checkout@v4
+
+      # 2. Zistenie verzie: pri tagu z mena tagu, pri PR z hashu commitu
+      - name: Version check
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 3. Prihlásenie do GHCR (len pri tagu)
+      - name: Login to GHCR
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # 4. Build image (vždy)
+      - name: Build image
+        run: docker build --build-arg VERSION=${{ steps.version.outputs.version }} -t $IMAGE:${{ steps.version.outputs.version }} app
+
+      # 5. Push image (len pri tagu)
+      - name: Push image
+        if: github.ref_type == 'tag'                             # OPRAVA: bez if by push bežal aj pri PR bez prihlásenia
+        run: docker push $IMAGE:${{ steps.version.outputs.version }}   # OPRAVA: len meno image, bez -t, app a bloku z kroku 2
