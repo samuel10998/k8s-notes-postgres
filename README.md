@@ -2,17 +2,18 @@
 
 REST API na poznámky (Go) s databázou PostgreSQL, nasadené do lokálneho kind klastra. Je to cvičné take-home zadanie na pozíciu junior DevOps.
 
-Kód appky v `app/` dodali vývojári. Moja časť je Dockerfile, klaster, Kubernetes manifesty, Helm chart, nasadzovanie cez Argo CD a dokumentácia. Ako som postupoval a na aké problémy som narazil, je v [docs/postup.md](docs/postup.md).
+Kód appky v `app/` dodali vývojári. Moja časť je Dockerfile, klaster, Kubernetes manifesty, Helm chart, CI v GitHub Actions, nasadzovanie cez Argo CD a dokumentácia. Ako som postupoval a na aké problémy som narazil, je v [docs/postup.md](docs/postup.md).
 
 ## Štruktúra
 
 ```
-app/              kód appky a Dockerfile
-cluster/          kind config, values pre Traefik a Argo CD
-k8s/              Kubernetes manifesty (nasadenie bez Helmu)
-helm/notes-app/   Helm chart (dev a prod)
-argocd/           Argo CD Applications (dev a prod)
-docs/             postup
+.github/workflows/  CI: build image a push do GHCR
+app/                kód appky a Dockerfile
+cluster/            kind config, values pre Traefik a Argo CD
+k8s/                Kubernetes manifesty (nasadenie bez Helmu)
+helm/notes-app/     Helm chart (dev a prod)
+argocd/             Argo CD Applications (dev a prod)
+docs/               postup
 ```
 
 ## Požiadavky
@@ -28,12 +29,8 @@ docs/             postup
 ## Spustenie
 
 ```powershell
-# image
-docker build --build-arg VERSION=1.0.0 -t notes-api:1.0.0 app
-
-# klaster a image v ňom
+# klaster (image si stiahne sám z ghcr.io/samuel10998/notes-api)
 kind create cluster --config cluster/kind-config.yaml
-kind load docker-image notes-api:1.0.0 --name notes
 
 # Traefik (ingress controller)
 helm repo add traefik https://traefik.github.io/charts
@@ -106,6 +103,33 @@ helm lint helm\notes-app
 helm template notes helm\notes-app -f helm/notes-app/values-prod.yaml -n notes-prod
 ```
 
+## CI (GitHub Actions)
+
+Workflow `.github/workflows/build.yaml`:
+
+| Udalosť | Čo spraví |
+|---|---|
+| PR so zmenou v `app/` alebo vo workflow | build image (bez pushu), výsledok je kontrola v PR |
+| push tagu `v*`, napríklad `v1.2.0` | build a push `ghcr.io/samuel10998/notes-api:1.2.0` |
+
+Do GHCR sa prihlasuje automatickým `GITHUB_TOKEN` (`permissions: packages: write`), v repe nie je žiadne heslo. Balík je verejný, takže si ho klaster stiahne bez prihlásenia.
+
+**Vydanie novej verzie:**
+
+```powershell
+# 1. CI: tag na aktuálnom main
+git switch main
+git pull
+git tag v1.2.0
+git push origin v1.2.0
+```
+
+2. počkať na zelený beh v záložke Actions
+3. vo vetve zvýšiť `appVersion` (a `version`) v `helm/notes-app/Chart.yaml`, PR, merge
+4. Argo CD nasadí novú verziu do dev aj prod
+
+Lokálny build na vývoj: `docker build --build-arg VERSION=dev -t notes-api:dev app`.
+
 ## Nasadzovanie (Argo CD)
 
 Argo CD sleduje vetvu `main`, cestu `helm/notes-app` a nasadzuje dva `Application` z `argocd/`:
@@ -151,7 +175,7 @@ kubectl exec deploy/notes-api -n notes-dev -- touch /app/test
 
 ## Čo je v klastri
 
-- **API:** image `notes-api:1.0.0` (multi-stage, 10 MB, beží ako non-root), nastavenia z ConfigMapy a heslo zo Secretu, readiness `/readyz`, liveness `/healthz`. Dev 1 replika, prod 3.
+- **API:** image `ghcr.io/samuel10998/notes-api:1.1.0` z GitHub Actions (multi-stage, 10 MB, beží ako non-root), nastavenia z ConfigMapy a heslo zo Secretu, readiness `/readyz`, liveness `/healthz`. Dev 1 replika, prod 3.
 - **PostgreSQL:** `postgres:16.16-trixie`, 1 replika, dáta na PVC (dev 1 Gi, prod 2 Gi)
 - **Ingress:** Traefik v3.7.20 (Helm chart 42.4.3) ako NodePort 30080/30443, kind ho mapuje na `127.0.0.1:80` a `443`. Do stavu Ingressov zapisuje adresu `127.0.0.1`, inak by ich Argo CD považovalo za `Progressing`.
 - **Argo CD:** v3.6.4 (Helm chart 10.20.4) v namespace `argocd`, UI cez Traefik na `argocd.localhost`
@@ -197,4 +221,8 @@ Kód appky vygenerovala AI (Claude) ako súčasť zadania. Pri DevOps časti som
 
 ## Ďalej
 
-- CI: GitHub Actions zbuildí image a pushne ho do GHCR, novú verziu potom nasadí Argo CD cez zmenu v Gite
+- zvýšiť verzie akcií v workflow (`actions/checkout`, `docker/login-action`), staré bežia na Node.js 20
+- testy v CI: `go vet` a `go test` pre appku, `helm lint` pre chart
+- nová verzia najprv len do dev a do prod až po overení
+- CI by po vydaní samo otvorilo PR so zmenou `appVersion`
+- Traefik a Argo CD tiež pod Argo CD (app of apps)
