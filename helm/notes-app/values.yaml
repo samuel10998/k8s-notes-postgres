@@ -21,7 +21,7 @@ secretName: notes-secret
 api:
   replicas: 1
   image:
-    repository: notes-api
+    repository: ghcr.io/samuel10998/notes-api
     tag: ""
   resources:
     requests:
