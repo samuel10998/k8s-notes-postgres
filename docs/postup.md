@@ -784,3 +784,49 @@ helm install argocd argo/argo-cd --version 10.20.4 -n argocd --create-namespace 
 - `helm install argocd argo/argocd`: zlé meno chartu, chýbalo `--create-namespace` aj `-f`
 - `valueFiles` ako reťazec namiesto zoznamu
 - transcript do `.logs/` namiesto `./logs/`. `.logs` nie je v `.gitignore` a log by sa dostal do repa.
+
+---
+
+## Krok 12: GitHub Actions a vydanie z GHCR (`feature/ci`, `feature/release-1.1.0`)
+
+**Cieľ:** image nebuildiť ručne na PC, ale v CI z kódu v Gite, pushnúť ho do registry GHCR a nasadiť cez Argo CD bez `kind load`.
+
+### Workflow `.github/workflows/build.yaml`
+
+| Časť | Nastavenie |
+|---|---|
+| `on` | `pull_request` pri zmene v `app/**` alebo vo workflow (len build), `push` tagov `v*` (build a push) |
+| `permissions` | `contents: read`, `packages: write` |
+| `env` | `IMAGE: ghcr.io/samuel10998/notes-api` (malými písmenami) |
+| job `build` | `runs-on: ubuntu-latest`, 5 krokov |
+
+Kroky:
+1. `actions/checkout`: runner je na začiatku prázdny
+2. zistenie verzie v bashi: pri tagu `${GITHUB_REF_NAME#v}` (z `v1.1.0` je `1.1.0`), pri PR `sha-${GITHUB_SHA::7}`. Výsledok ide cez `$GITHUB_OUTPUT` do `steps.version.outputs.version`.
+3. `docker/login-action` do `ghcr.io` s `GITHUB_TOKEN`, len pri tagu (`if: github.ref_type == 'tag'`)
+4. `docker build` s `--build-arg VERSION` a tagom `$IMAGE:<verzia>`
+5. `docker push`, len pri tagu
+
+- `${{ }}` dosadí GitHub pred spustením kroku, `$PREMENNA` bash počas behu. V logu je preto `$IMAGE` nevyhodnotené a verzia už dosadená.
+- heslo nie je v súbore. `GITHUB_TOKEN` vytvorí GitHub pri každom behu a čo smie, určujú `permissions`.
+
+### PR a vydanie
+
+- v PR prebehli checkout, verzia a build. Login a push boli `skipped`. PR dostal zelenú fajku a až potom som ho mergol.
+- pri PR je `GITHUB_SHA` skúšobný merge PR do `main`, nie commit vetvy, preto mal image tag `sha-1999334` a nie `630f4b1`
+- vydanie: `git tag v1.1.0` na aktuálnom `main` a `git push origin v1.1.0` (obyčajný push tagy neposiela). Workflow prebehol so všetkými krokmi a pushol `ghcr.io/samuel10998/notes-api:1.1.0`.
+- balík `notes-api` je prepojený s repom (`org.opencontainers.image.source`) a je verejný. `docker pull` bez prihlásenia prešiel.
+
+### Nasadenie z GHCR
+
+- vetva `feature/release-1.1.0`: `values.yaml` `api.image.repository: ghcr.io/samuel10998/notes-api`, `Chart.yaml` `appVersion: "1.1.0"` a `version: 0.2.0`
+- `helm template` ukázal `image: "ghcr.io/samuel10998/notes-api:1.1.0"`
+- PR, merge a Argo nasadil dev aj prod. `values-prod.yaml` image neprepisuje, takže nová verzia išla do oboch naraz.
+- v `describe` Podu: `Pulling image "ghcr.io/..."` a `Successfully pulled ... in 2.47s`. `Image ID` má rovnaký digest `sha256:dcb1de79...` ako push v CI a `docker pull`.
+- `/api/info` na `notes-dev.localhost` aj `notes.localhost` vracia `1.1.0`
+
+### Problémy a poznámky
+
+- `docker push` nepozná `-t` ani kontext, berie len meno image. Bez `if` by push bežal aj pri PR bez prihlásenia.
+- upozornenie: `actions/checkout@v4` a `docker/login-action@v3` bežia na Node.js 20, ktorý GitHub vyraďuje. Treba ich zvýšiť na novšie major verzie.
+- PR, ktorý mení len chart, workflow nespustí, lebo nemení `app/` ani workflow
